@@ -21,6 +21,7 @@ from collections import deque
 import requests
 import threading
 from streamlit_autorefresh import st_autorefresh
+from kafka import KafkaProducer
 
 # ===========================
 # PAGE CONFIG
@@ -52,6 +53,8 @@ ARTIFACT_DIR = os.environ.get("ARTIFACT_DIR", "/tmp/recsys-artifacts")
 LOG_PATH = os.path.join(ARTIFACT_DIR, "new_events_log.csv")
 RECOMMENDATIONS_PATH = os.path.join(
     ARTIFACT_DIR, "realtime_recommendations.json")
+
+IDS_MAPPING_PATH = os.path.join(ARTIFACT_DIR, "ids_mapping.json")
 
 # ===========================
 # STYLING
@@ -190,8 +193,123 @@ def check_airflow_health():
 # DATA FETCHING FUNCTIONS
 # ===========================
 
+ACTIONS = [
+    "action_play_video", "action_pause_video", "action_seek_video",
+    "action_stop_video", "action_problem_check", "action_problem_check_correct",
+    "action_problem_check_incorrect", "action_click_forum", "action_create_comment",
+    "action_click_courseware", "action_close_courseware", "action_load_video",
+    "action_click_about", "action_click_progress",
+]
 
-@st.cache_data(ttl=10)
+@st.cache_data(ttl=60)
+def load_ids_mapping():
+    """Load users/courses list from ids_mapping.json (if exists)"""
+    try:
+        if os.path.exists(IDS_MAPPING_PATH):
+            with open(IDS_MAPPING_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data.get("users", []), data.get("courses", [])
+    except Exception:
+        pass
+    return [], []
+
+@st.cache_data(ttl=60)
+def get_courses_from_db(limit=300):
+    """Fallback: load distinct course_id from DB if ids_mapping.json missing"""
+    try:
+        conn = psycopg2.connect(
+            host=PG_HOST, port=PG_PORT,
+            user=PG_USER, password=PG_PASSWORD,
+            dbname=PG_DB
+        )
+        q = f"""
+            SELECT DISTINCT course_id
+            FROM interactions
+            WHERE course_id IS NOT NULL
+            ORDER BY course_id
+            LIMIT {int(limit)}
+        """
+        df = pd.read_sql(q, conn)
+        conn.close()
+        return df["course_id"].astype(str).tolist()
+    except Exception:
+        return []
+
+@st.cache_data(ttl=600)
+def get_users_from_db(limit=300):
+    """Fallback: load user_id from users table if ids_mapping.json missing"""
+    try:
+        conn = psycopg2.connect(
+            host=PG_HOST, port=PG_PORT,
+            user=PG_USER, password=PG_PASSWORD,
+            dbname=PG_DB
+        )
+        q = f"""
+            SELECT user_id
+            FROM users
+            ORDER BY user_id
+            LIMIT {int(limit)}
+        """
+        df = pd.read_sql(q, conn)
+        conn.close()
+        return df["user_id"].astype(str).tolist()
+    except Exception:
+        return []
+
+@st.cache_resource
+def get_kafka_producer():
+    """Singleton KafkaProducer"""
+    return KafkaProducer(
+        bootstrap_servers=[KAFKA_BOOTSTRAP],
+        value_serializer=lambda x: json.dumps(x).encode("utf-8"),
+        retries=3,
+        retry_backoff_ms=500,
+    )
+
+def send_event_to_kafka(username: str, course_id: str, action: str):
+    """Send event to Kafka topic"""
+    producer = get_kafka_producer()
+    event = {
+        "username": username,
+        "course_id": course_id,
+        "action": action,
+        "timestamp": time.time(),
+    }
+    producer.send(KAFKA_TOPIC, value=event)
+    producer.flush()
+    return event
+
+def read_recommendations_file():
+    """Read latest consumer output JSON (can be stale)"""
+    try:
+        if os.path.exists(RECOMMENDATIONS_PATH):
+            with open(RECOMMENDATIONS_PATH, "r", encoding="utf-8") as f:
+                return json.load(f)
+    except Exception:
+        pass
+    return None
+
+def wait_for_consumer_result(target_user: str, target_course: str, min_ts: float, timeout_sec: int = 10):
+    """
+    Poll realtime_recommendations.json until:
+      - user_id == target_user
+      - current_course == target_course
+      - timestamp >= min_ts
+    """
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        data = read_recommendations_file()
+        if data:
+            if str(data.get("user_id")) == str(target_user) and str(data.get("current_course")) == str(target_course):
+                if float(data.get("timestamp", 0)) >= float(min_ts):
+                    return data
+        time.sleep(0.35)
+    return None
+
+
+#==== neww
+
+@st.cache_data(ttl=100)
 def get_database_stats():
     """Get statistics from PostgreSQL"""
     try:
@@ -260,7 +378,7 @@ def get_database_stats():
         }
 
 
-@st.cache_data(ttl=10)
+@st.cache_data(ttl=100)
 def get_interactions_data():
     """Get interactions data for analysis"""
     try:
@@ -288,7 +406,7 @@ def get_interactions_data():
         return pd.DataFrame()
 
 
-@st.cache_data(ttl=10)
+@st.cache_data(ttl=100)
 def get_course_stats():
     """Get course statistics"""
     try:
@@ -324,7 +442,7 @@ def get_course_stats():
         return pd.DataFrame()
 
 
-@st.cache_data(ttl=10)
+@st.cache_data(ttl=100)
 def get_user_stats():
     """Get user statistics"""
     try:
@@ -457,19 +575,19 @@ def get_model_training_history(model_name=None):
         return pd.DataFrame()
 
 
-@st.cache_data(ttl=30)
+@st.cache_data(ttl=100)
 def get_lgbm_model_metrics():
     """Get LightGBM model metrics from training history"""
     return get_model_training_history('lgbm_dropout')
 
 
-@st.cache_data(ttl=30)
+@st.cache_data(ttl=100)
 def get_als_model_metrics():
     """Get Spark ALS model metrics from training history"""
     return get_model_training_history('spark_als')
 
 
-@st.cache_data(ttl=30)
+@st.cache_data(ttl=100)
 def calculate_recommendation_metrics():
     """Calculate precision@k and recall@k for ALS recommendations"""
     try:
@@ -592,14 +710,15 @@ st.markdown('<h1 class="main-header">📊 RecSys Monitoring Dashboard</h1>',
 # ===========================
 # TAB NAVIGATION
 # ===========================
-tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
+tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs([
     "🏠 Overview",
     "📈 Analytics",
     "🔄 Real-time Events",
     "📚 Course Stats",
     "👥 User Stats",
     "🤖 Model Evaluation",
-    "📜 Training History"
+    "📜 Training History",
+    "🎮 Recsys Playground"
 ])
 
 # ===========================
@@ -2645,6 +2764,102 @@ with tab7:
         3. Lịch sử sẽ được tự động lưu sau mỗi lần training
         """)
 
+
+
+
+
+with tab8:
+    st.subheader("🎮 Recsys Playground - Simulate User Action & Get Recommendations")
+    st.caption("Chọn user/course/action → gửi event vào Kafka → đợi consumer cập nhật realtime_recommendations.json → hiển thị % và top-5 gợi ý.")
+
+    # Load options
+    mapped_users, mapped_courses = load_ids_mapping()
+    users_list = mapped_users if mapped_users else get_users_from_db()
+    courses_list = mapped_courses if mapped_courses else get_courses_from_db()
+
+    if not users_list:
+        st.warning("Không tìm thấy danh sách users (ids_mapping.json không có, DB cũng không query được).")
+    if not courses_list:
+        st.warning("Không tìm thấy danh sách courses (ids_mapping.json không có, DB cũng không query được).")
+
+    left, right = st.columns([1, 2], gap="large")
+
+    with left:
+        st.markdown("### 1) Chọn input")
+
+        username = st.selectbox("👤 User", options=users_list if users_list else ["demo_user"], key="pg_user")
+        course_id = st.selectbox("📚 Current Course", options=courses_list if courses_list else ["demo_course"], key="pg_course")
+        action = st.selectbox("🧩 Action", options=ACTIONS, index=0, key="pg_action")
+
+        st.markdown("---")
+
+        timeout_sec = st.slider("⏱️ Timeout chờ consumer (giây)", 3, 30, 10, key="pg_timeout")
+        send_btn = st.button("🚀 Send Event to Kafka", type="primary", use_container_width=True)
+
+        st.markdown("### 2) Info")
+        st.code(f"KAFKA_BOOTSTRAP={KAFKA_BOOTSTRAP}\nKAFKA_TOPIC={KAFKA_TOPIC}\nARTIFACT_DIR={ARTIFACT_DIR}")
+
+        st.info("Lưu ý: Consumer phải đang chạy và ghi file realtime_recommendations.json")
+
+    with right:
+        st.markdown("### 📈 Kết quả từ Consumer")
+        latest = read_recommendations_file()
+
+        if send_btn:
+            t0 = time.time()
+            try:
+                event = send_event_to_kafka(username, course_id, action)
+                st.success(f"Đã gửi event: {event}")
+            except Exception as e:
+                st.error(f"Gửi Kafka thất bại: {str(e)[:200]}")
+                st.stop()
+
+            with st.spinner("Đang đợi consumer xử lý & cập nhật kết quả..."):
+                result = wait_for_consumer_result(username, course_id, min_ts=t0, timeout_sec=timeout_sec)
+
+            if not result:
+                st.warning(
+                    "Không thấy kết quả mới (timeout). "
+                    "Kiểm tra consumer có chạy không và có ghi đúng ARTIFACT_DIR không."
+                )
+                if latest:
+                    st.info("Hiển thị kết quả gần nhất (có thể không khớp user/course):")
+                    st.json(latest)
+            else:
+                # Show metrics
+                col1, col2, col3, col4 = st.columns(4)
+                col1.metric("User", str(result.get("user_id", "N/A")))
+                col2.metric("Course", str(result.get("current_course", "N/A")))
+                col3.metric("% hoàn thành/đạt (ước lượng)", f"{result.get('current_pass_prob', 'N/A')}%")
+                col4.metric("Status", str(result.get("status", "N/A")))
+
+                st.caption(f"Event count: {result.get('event_count','N/A')} | Timestamp: {result.get('timestamp','N/A')}")
+
+                # Render recommendations
+                st.markdown("#### 💡 Top 5 Recommended Courses")
+                recs = result.get("recommendations", [])
+                if recs:
+                    rows = []
+                    for r in recs:
+                        rows.append({
+                            "Rank": r.get("rank"),
+                            "Course": r.get("course_id"),
+                            "Pass chance (%)": r.get("pass_chance"),
+                            "Type": "Retake" if r.get("is_retake") else "New"
+                        })
+                    st.dataframe(rows, use_container_width=True, hide_index=True)
+                else:
+                    st.info("Consumer đang 'Gathering data...' (chưa đủ tín hiệu để gợi ý).")
+
+        else:
+            # Show latest snapshot
+            if latest:
+                is_stale = (time.time() - float(latest.get("timestamp", 0))) > 60
+                if is_stale:
+                    st.warning("Kết quả hiện tại đã cũ (>60s). Có thể consumer đang dừng.")
+                st.json(latest)
+            else:
+                st.info("Chưa có realtime_recommendations.json. Hãy chạy consumer và gửi event.")
 # ===========================
 # FOOTER
 # ===========================
